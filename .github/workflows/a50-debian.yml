@@ -1,0 +1,90 @@
+name: A50 Debian ARM64
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/a50-debian.yml']
+permissions:
+  contents: read
+jobs:
+  rootfs:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - name: Prepare native ARM64 builder
+        run: |
+          set -eu
+          test "$(uname -m)" = aarch64
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends debootstrap debian-archive-keyring e2fsprogs
+      - name: Build and verify Debian filesystem only
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir out
+          sudo bash -se <<'BUILD'
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          R=$(mktemp -d)
+          packages=systemd-sysv,udev,dbus,openssh-server,iproute2,iputils-ping,wpasupplicant,iw,rfkill,ca-certificates,curl,git,python3,python3-venv,python3-pip,kmod,procps,iptables
+          debootstrap --arch=arm64 --variant=minbase --include="$packages" --keyring=/usr/share/keyrings/debian-archive-keyring.gpg bookworm "$R" https://deb.debian.org/debian
+          echo a50 > "$R/etc/hostname"
+          printf '127.0.0.1 localhost\n127.0.1.1 a50\n::1 localhost\n' > "$R/etc/hosts"
+          printf '%s\n' 'deb https://deb.debian.org/debian bookworm main' 'deb https://deb.debian.org/debian-security bookworm-security main' > "$R/etc/apt/sources.list"
+          printf '# Root is mounted by the A50 initramfs.\n' > "$R/etc/fstab"
+          mkdir -p "$R/vendor" "$R/userdata" "$R/run/sshd" "$R/etc/ssh/sshd_config.d" "$R/etc/systemd/system/ssh.service.d"
+          cat > "$R/etc/ssh/sshd_config.d/00-a50.conf" <<'SSH'
+          AddressFamily inet
+          ListenAddress 10.15.19.82
+          AuthenticationMethods publickey
+          PermitRootLogin prohibit-password
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitEmptyPasswords no
+          AuthorizedKeysFile /run/a50/authorized_keys
+          AllowUsers root
+          SSH
+          # No private key is included. The local initramfs must supply the public key and USB address.
+          cat > "$R/etc/systemd/system/ssh.service.d/a50.conf" <<'UNIT'
+          [Unit]
+          ConditionPathExists=/run/a50/authorized_keys
+          StartLimitIntervalSec=0
+          [Service]
+          ExecStartPre=
+          ExecStartPre=/usr/bin/ssh-keygen -A
+          ExecStartPre=/usr/sbin/sshd -t
+          Restart=on-failure
+          RestartSec=5
+          UNIT
+          systemctl --root="$R" enable ssh.service
+          systemctl --root="$R" mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+          systemctl --root="$R" set-default multi-user.target
+          test "$(chroot "$R" dpkg --print-architecture)" = arm64
+          chroot "$R" /usr/bin/python3 --version
+          chroot "$R" /usr/bin/ssh-keygen -A
+          chroot "$R" /usr/sbin/sshd -t
+          chroot "$R" /usr/sbin/sshd -T | grep -E '^(listenaddress|passwordauthentication|authorizedkeysfile|authenticationmethods) '
+          chroot "$R" dpkg-query -W > out/packages.txt
+          chroot "$R" apt-get clean
+          rm -f "$R"/etc/ssh/ssh_host_* "$R/var/lib/systemd/random-seed" "$R/var/lib/dbus/machine-id" "$R/etc/resolv.conf"
+          ln -s /etc/machine-id "$R/var/lib/dbus/machine-id"
+          : > "$R/etc/machine-id"
+          : > "$R/etc/resolv.conf"
+          test -z "$(find "$R/etc/ssh" -name 'ssh_host_*' -print -quit)"
+          test -e "$R/lib/systemd/systemd"
+          truncate -s 3072M out/debian.img
+          mkfs.ext4 -q -F -L a50-debian -b 4096 -O ^orphan_file,^metadata_csum_seed -d "$R" out/debian.img
+          e2fsck -fn out/debian.img
+          cd out
+          sha256sum debian.img > SHA256SUMS
+          gzip -1 debian.img
+          sha256sum debian.img.gz packages.txt >> SHA256SUMS
+          cat SHA256SUMS
+          BUILD
+      - uses: actions/upload-artifact@v4
+        with:
+          name: a50-debian-arm64
+          path: out/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
